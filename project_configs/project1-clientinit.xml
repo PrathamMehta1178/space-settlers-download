@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<TeamClientConfig>
+    <!-- Full class name used by the simulator to load this team's AI -->
+    <classname>spacesettlers.clients.prathamMehta.PrathamTeamClient</classname>
+
+    <!-- Team color displayed on ships and bases in the GUI -->
+    <teamColorRed>255</teamColorRed>
+    <teamColorGreen>140</teamColorGreen>
+    <teamColorBlue>0</teamColorBlue>
+
+    <!-- Name shown in the ladder results -->
+    <ladderName>PrathamMehta BFS Miner</ladderName>
+
+    <!-- Start with one ship; more can be purchased during the game -->
+    <numberInitialShipsInTeam>1</numberInitialShipsInTeam>
+</TeamClientConfig>

@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<TeamClientConfig>
+    <classname>spacesettlers.clients.prathamMehta.PrathamTeamClient</classname>
+    <teamColorRed>255</teamColorRed>
+    <teamColorGreen>140</teamColorGreen>
+    <teamColorBlue>0</teamColorBlue>
+    <ladderName>PrathamMehta BFS Miner</ladderName>
+    <numberInitialShipsInTeam>1</numberInitialShipsInTeam>
+</TeamClientConfig>
