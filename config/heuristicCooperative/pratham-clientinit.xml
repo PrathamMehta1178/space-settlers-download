@@ -4,6 +4,6 @@
     <teamColorRed>255</teamColorRed>
     <teamColorGreen>140</teamColorGreen>
     <teamColorBlue>0</teamColorBlue>
-    <ladderName>PrathamMehta BFS Miner</ladderName>
+    <ladderName>PrathamMehta A* Miner</ladderName>
     <numberInitialShipsInTeam>1</numberInitialShipsInTeam>
 </TeamClientConfig>

@@ -51,7 +51,7 @@
 			<configFile>passive-heuristic-game-clientinit.xml</configFile>
 		</HighLevelTeamConfig>
 		<HighLevelTeamConfig>
-			<teamName>PrathamMehta BFS Miner</teamName>
+			<teamName>PrathamMehta A* Miner</teamName>
 			<configFile>pratham-clientinit.xml</configFile>
 		</HighLevelTeamConfig>
 	</teams>
@@ -71,7 +71,7 @@
 			<teamName>HeuristicMinerTeam</teamName>
 		</BaseConfig>
 		<BaseConfig>
-			<teamName>PrathamMehta BFS Miner</teamName>
+			<teamName>PrathamMehta A* Miner</teamName>
 		</BaseConfig>
 	</bases>
 

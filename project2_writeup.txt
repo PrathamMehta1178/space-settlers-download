@@ -1,0 +1,50 @@
+Project 2 Writeup - Pratham Mehta and Alex Gao
+
+A* Implementation
+
+Our agent uses A* search on a grid-based navigation graph to move around the toroidal world. The world
+is split into a 20x9 grid, which gives roughly 80x120 pixel cells. Each cell is checked for obstacles
+during graph construction and if a non-mineable asteroid or base is sitting in that cell, it gets marked
+as blocked. Otherwise, a vertex is placed at the center of the cell and connected to its 4 neighbors
+(up, down, left, right). The edges wrap around at the world boundaries since the world is a torus.
+
+The A* search itself uses a PriorityQueue sorted by fCost (gCost + heuristic). It pulls the lowest
+fCost vertex off the queue, marks it as visited, and then checks all its neighbors. For each neighbor,
+it calculates the tentative gCost through the current vertex and updates it if this path is cheaper
+than any previously found path. Once the goal vertex is reached, the path is reconstructed by tracing
+back through a parent map from goal to start and reversing it.
+
+To handle the dynamic environment, the agent replans when obstacles drift into the planned path or when
+the ship gets stuck at the same waypoint for too long (60 ticks). Replanning rebuilds the entire graph
+from the current world state and runs A* again with the live target position. To avoid replanning too
+frequently, there is a cooldown of 15 ticks between replans. The path blockage check only looks 4 waypoints
+ahead so distant obstacles that might move away before the ship reaches them don't trigger unnecessary replans.
+
+The ship follows the A* path by using MoveAction toward each waypoint with a velocity vector pointing
+toward the next waypoint after that. This lets the ship carry momentum through grid nodes instead of
+stopping at each one. On the last waypoint it switches to MoveToObjectAction to properly dock with
+the target.
+
+Heuristic
+
+The heuristic is toroidal Euclidean distance - the straight-line distance between two points on a
+torus. For each axis, it takes the minimum of the direct distance and the wrapped distance, then
+computes sqrt(dx^2 + dy^2). This is admissible because the straight line between two points is always
+less than or equal to any actual path through the grid, so it never overestimates. It is consistent
+because moving from one vertex to a neighbor reduces the heuristic by at most the edge cost between
+them, satisfying h(n) <= cost(n, n') + h(n') for all edges. 
+
+Target Selection
+
+The agent picks targets based on priority. If the ship's energy drops below 2000, it goes for the
+nearest beacon to avoid dying. If the ship is carrying more than 500 total resources, it heads to our
+team's nearest base to deposit them so they count toward the score. Otherwise, it goes for the nearest
+unclaimed mineable asteroid. If there are no mineable asteroids available, it falls back to collecting
+beacons. Ships on the same team claim targets so they dont chase the same object.
+
+Why Cooperative
+
+We chose the cooperative path because the scoring (Stars + Beacons + Mineable Asteroids - 0.5 * Collisions)
+rewards collecting resources without needing combat mechanics. This let us focus on getting
+the A* pathfinding and target selection working well rather than splitting effort between navigation
+and fighting.

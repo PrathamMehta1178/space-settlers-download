@@ -18,9 +18,12 @@ import spacesettlers.clients.TeamClient;
 import spacesettlers.game.AbstractGameAgent;
 import spacesettlers.graphics.CircleGraphics;
 import spacesettlers.graphics.LineGraphics;
+import spacesettlers.graphics.RectangleGraphics;
 import spacesettlers.graphics.SpacewarGraphics;
 import spacesettlers.objects.AbstractActionableObject;
 import spacesettlers.objects.AbstractObject;
+import spacesettlers.objects.Asteroid;
+import spacesettlers.objects.Base;
 import spacesettlers.objects.Beacon;
 import spacesettlers.objects.Ship;
 import spacesettlers.objects.powerups.SpaceSettlersPowerupEnum;
@@ -30,18 +33,22 @@ import spacesettlers.utilities.Position;
 import spacesettlers.utilities.Vector2D;
 
 /**
- * main agent class that controls the ship using bfs to navigate to beacons.
- * it builds a grid graph over the world, runs bfs to find the shortest path,
- * and follows waypoints using moveaction to get to beacons without hitting stuff.
+ * main agent class that controls the ship using a* to navigate around the world.
+ * it builds a grid graph, runs a* to find optimal paths, and follows waypoints
+ * using moveaction. targets mineable asteroids for resources, beacons for energy,
+ * and returns to base to deposit resources when carrying enough.
  */
 public class PrathamTeamClient extends TeamClient {
 
     // per-ship state maps, keyed by ship uuid
 
-    // which beacon each ship is going after right now
+    // what each ship is currently going after (asteroid, beacon, or base)
     private Map<UUID, AbstractObject> shipTargets;
 
-    // the bfs path the ship is currently following (list of vertices from start to goal)
+    // whether the ship is currently heading to base to drop off resources
+    private Map<UUID, Boolean> shipAimingForBase;
+
+    // the a* path the ship is currently following (list of vertices from start to goal)
     private Map<UUID, List<SearchVertex>> shipPaths;
 
     // which waypoint in the path the ship is heading to next
@@ -50,10 +57,14 @@ public class PrathamTeamClient extends TeamClient {
     // how many ticks the ship has been stuck at the same waypoint without moving forward
     private Map<UUID, Integer> shipStuckTicks;
 
-    // tracks which beacons are already claimed by a ship so we dont send two ships to the same one
-    private Map<UUID, UUID> claimedBeacons;
+    // tracks how many ticks since we last replanned for each ship.
+    // the rubric says we cant replan every tick, so we enforce a minimum gap
+    private Map<UUID, Integer> shipReplanCooldowns;
 
-    // the navigation graph shared by all ships, gets rebuilt if bfs cant find a path
+    // tracks which targets are already claimed by a ship so we dont send two ships to the same one
+    private Map<UUID, UUID> claimedTargets;
+
+    // the navigation graph shared by all ships, gets rebuilt if a* cant find a path
     private SearchGraph graph;
 
     // how close (as a fraction of cell size) the ship needs to be before we move on to the next waypoint.
@@ -68,23 +79,37 @@ public class PrathamTeamClient extends TeamClient {
     // its stuck and rebuild the graph + replan. 60 ticks is about 2 seconds
     private static final int STUCK_THRESHOLD = 60;
 
+    // minimum number of ticks between replans. the rubric requires >= 10 ticks
+    // between plans, so we use 15 to be safe
+    private static final int REPLAN_COOLDOWN = 15;
+
+    // if the ships energy drops below this, forget whatever were doing and go
+    // get a beacon before we die. 2000 gives enough time to reach one
+    private static final double LOW_ENERGY_THRESHOLD = 2000;
+
+    // once the ship is carrying this many total resources, head to base to
+    // deposit them so they count toward our score
+    private static final int RESOURCE_THRESHOLD = 500;
+
     /**
      * runs once when the game starts. sets up all the maps and builds the initial
      * navigation graph from the current world state.
      */
     @Override
     public void initialize(Toroidal2DPhysics space) {
-        shipTargets     = new HashMap<>();
-        shipPaths       = new HashMap<>();
-        shipPathIndices = new HashMap<>();
-        shipStuckTicks  = new HashMap<>();
-        claimedBeacons  = new HashMap<>();
+        shipTargets         = new HashMap<>();
+        shipAimingForBase   = new HashMap<>();
+        shipPaths           = new HashMap<>();
+        shipPathIndices     = new HashMap<>();
+        shipStuckTicks      = new HashMap<>();
+        shipReplanCooldowns = new HashMap<>();
+        claimedTargets      = new HashMap<>();
         graph = new SearchGraph(space);
     }
 
     /**
      * called every tick. loops through all our ships and bases and picks an action
-     * for each one. ships get the bfs pathfinding logic, bases just do nothing.
+     * for each one. ships get the a* pathfinding logic, bases just do nothing.
      */
     @Override
     public Map<UUID, AbstractAction> getMovementStart(Toroidal2DPhysics space,
@@ -104,10 +129,12 @@ public class PrathamTeamClient extends TeamClient {
     }
 
     /**
-     * the main decision logic for a single ship each tick. figures out if we need a
-     * new target beacon, plans a bfs path if so, then follows the path by issuing
-     * moveactions toward each waypoint. switches to movetoobjectaction on the last
-     * leg so we actually dock with the beacon properly.
+     * the main decision logic for a single ship each tick. picks a target based
+     * on priority: 
+     * (1) beacon if energy is low, 
+     * (2) base if carrying resources,
+     * (3) nearest mineable asteroid otherwise. plans an a* path and follows
+     * waypoints using moveaction, switching to movetoobjectaction on the last leg.
      */
     private AbstractAction decideAction(Toroidal2DPhysics space, Ship ship) {
         UUID id = ship.getId();
@@ -116,35 +143,63 @@ public class PrathamTeamClient extends TeamClient {
         shipPaths.putIfAbsent(id, null);
         shipPathIndices.putIfAbsent(id, 0);
         shipTargets.putIfAbsent(id, null);
+        shipAimingForBase.putIfAbsent(id, false);
         shipStuckTicks.putIfAbsent(id, 0);
+        shipReplanCooldowns.putIfAbsent(id, 0);
+
+        // tick the replan cooldown counter up each tick
+        shipReplanCooldowns.put(id, shipReplanCooldowns.get(id) + 1);
 
         AbstractObject currentTarget = shipTargets.get(id);
+        boolean aimingForBase = shipAimingForBase.get(id);
 
-        // check if we need a new target. have to query the live object from physics
-        // because the stored reference is a stale clone and its isAlive() never updates
-        boolean retarget = true;
-        if (currentTarget != null) {
+        // check if we need a new target
+        boolean retarget = false;
+
+        if (currentTarget == null) {
+            retarget = true;
+        } else {
+            // query the live object because our stored reference is a stale clone
             AbstractObject liveTarget = space.getObjectById(currentTarget.getId());
-            retarget = (liveTarget == null || !liveTarget.isAlive());
+            if (liveTarget == null || !liveTarget.isAlive()) {
+                retarget = true;
+            }
         }
 
-        // pick a new beacon and plan a fresh bfs path
+        // if we just delivered resources to base, pick a new target
+        if (aimingForBase && ship.getResources().getTotal() == 0) {
+            retarget = true;
+            shipAimingForBase.put(id, false);
+            aimingForBase = false;
+        }
+
+        // emergency: if energy is low and were not already going for a beacon, switch
+        if (ship.getEnergy() < LOW_ENERGY_THRESHOLD && !retarget) {
+            if (!(currentTarget instanceof Beacon)) {
+                retarget = true;
+            }
+        }
+
+        // if were carrying enough resources and not already heading to base, go deposit
+        if (ship.getResources().getTotal() > RESOURCE_THRESHOLD && !aimingForBase && !retarget) {
+            retarget = true;
+        }
+
+        // pick a new target and plan a fresh a* path
         if (retarget) {
-            // let go of whatever beacon we were chasing before
+            // let go of whatever we were chasing before
             if (currentTarget != null) {
-                claimedBeacons.remove(currentTarget.getId());
+                claimedTargets.remove(currentTarget.getId());
             }
 
-            currentTarget = findNearestFreeBeacon(space, ship);
+            currentTarget = chooseTarget(space, ship);
 
             if (currentTarget == null) {
-                // no beacons available, just chill
                 shipTargets.put(id, null);
                 return new DoNothingAction();
             }
 
-            // claim this beacon so other ships on our team dont go for it too
-            claimedBeacons.put(currentTarget.getId(), id);
+            claimedTargets.put(currentTarget.getId(), id);
             shipTargets.put(id, currentTarget);
 
             List<SearchVertex> newPath = planPath(space, ship.getPosition(), currentTarget.getPosition());
@@ -153,11 +208,15 @@ public class PrathamTeamClient extends TeamClient {
             shipStuckTicks.put(id, 0);
         }
 
-        // follow the bfs path
+        // follow the a* path
         List<SearchVertex> path = shipPaths.get(id);
 
-        // if bfs couldnt find a path, just go straight for the beacon
+        // if a* couldnt find a path, just go straight for the target
         if (path == null || path.isEmpty()) {
+            AbstractObject liveObj = space.getObjectById(currentTarget.getId());
+            if (liveObj != null) {
+                return new MoveToObjectAction(space, ship.getPosition(), liveObj);
+            }
             return new MoveToObjectAction(space, ship.getPosition(), currentTarget);
         }
 
@@ -181,22 +240,45 @@ public class PrathamTeamClient extends TeamClient {
         if (idx > idxBefore) {
             shipStuckTicks.put(id, 0);
         } else {
-            int stuckTicks = shipStuckTicks.get(id) + 1;
-            shipStuckTicks.put(id, stuckTicks);
-
-            if (stuckTicks >= STUCK_THRESHOLD) {
-                // been stuck too long, rebuild the whole graph and get a new path
-                graph = new SearchGraph(space);
-                List<SearchVertex> freshPath = planPath(space, ship.getPosition(), currentTarget.getPosition());
-                shipPaths.put(id, freshPath);
-                shipPathIndices.put(id, 0);
-                shipStuckTicks.put(id, 0);
-                return new MoveToObjectAction(space, ship.getPosition(), currentTarget);
-            }
+            shipStuckTicks.put(id, shipStuckTicks.get(id) + 1);
         }
 
-        // on the last waypoint, switch to movetoobjectaction to dock with the beacon
+        // check if we need to replan, but only if the cooldown has passed.
+        // we replan when: (1) ship is stuck for too long, or (2) an obstacle
+        // has drifted into our planned path. both mean the current path is bad.
+        boolean needsReplan = false;
+        if (shipStuckTicks.get(id) >= STUCK_THRESHOLD) {
+            needsReplan = true;
+        } else if (graph.isPathBlocked(space, path, idx)) {
+            needsReplan = true;
+        }
+
+        if (needsReplan && shipReplanCooldowns.get(id) >= REPLAN_COOLDOWN) {
+            // get the live target position since it may have moved
+            AbstractObject liveTarget = space.getObjectById(currentTarget.getId());
+            Position targetPos = (liveTarget != null) ? liveTarget.getPosition() : currentTarget.getPosition();
+
+            graph = new SearchGraph(space);
+            List<SearchVertex> freshPath = planPath(space, ship.getPosition(), targetPos);
+            shipPaths.put(id, freshPath);
+            shipPathIndices.put(id, 0);
+            shipStuckTicks.put(id, 0);
+            shipReplanCooldowns.put(id, 0);
+
+            // update path and let the normal path-following code below handle movement
+            // instead of jumping straight at the target for a tick
+            path = freshPath;
+            idx = 0;
+        }
+
+        // on the last waypoint, switch to movetoobjectaction to dock with the target.
+        // use the live object so we track its current position, not where it was
+        // when we first picked it as a target
         if (idx >= path.size() - 1) {
+            AbstractObject liveObj = space.getObjectById(currentTarget.getId());
+            if (liveObj != null) {
+                return new MoveToObjectAction(space, ship.getPosition(), liveObj);
+            }
             return new MoveToObjectAction(space, ship.getPosition(), currentTarget);
         }
 
@@ -227,8 +309,8 @@ public class PrathamTeamClient extends TeamClient {
     }
 
     /**
-     * runs bfs from the nearest vertex to 'from' to the nearest vertex to 'to'.
-     * if bfs fails (path is null), it rebuilds the graph and tries one more time
+     * runs a* from the nearest vertex to 'from' to the nearest vertex to 'to'.
+     * if a* fails (path is null), it rebuilds the graph and tries one more time
      * in case the old graph was stale.
      */
     private List<SearchVertex> planPath(Toroidal2DPhysics space, Position from, Position to) {
@@ -237,7 +319,7 @@ public class PrathamTeamClient extends TeamClient {
 
         if (start == null || goal == null) return null;
 
-        List<SearchVertex> path = graph.bfs(start, goal);
+        List<SearchVertex> path = graph.astar(start, goal);
 
         if (path == null) {
             // graph might be outdated, rebuild and try once more
@@ -245,7 +327,7 @@ public class PrathamTeamClient extends TeamClient {
             start = graph.findNearestVertex(from);
             goal  = graph.findNearestVertex(to);
             if (start != null && goal != null) {
-                path = graph.bfs(start, goal);
+                path = graph.astar(start, goal);
             }
         }
         return path;
@@ -253,16 +335,15 @@ public class PrathamTeamClient extends TeamClient {
 
     /**
      * runs after all ships have moved each tick. does two cleanup tasks:
-     * 1. removes collected/dead beacons from the claimed map so new ones can be targeted
-     * 2. if a ship died this tick, clears all its state so it replans immediately on respawn
-     *    instead of trying to follow some stale path from its old position
+     * 1. removes collected/dead targets from the claimed map so they can be retargeted
+     * 2. if a ship died this tick, clears all its state so it replans on respawn
      */
     @Override
     public void getMovementEnd(Toroidal2DPhysics space,
             Set<AbstractActionableObject> actionableObjects) {
 
-        // drop claims on beacons that got collected or disappeared
-        claimedBeacons.entrySet().removeIf(entry -> {
+        // drop claims on targets that got collected or disappeared
+        claimedTargets.entrySet().removeIf(entry -> {
             AbstractObject obj = space.getObjectById(entry.getKey());
             return obj == null || !obj.isAlive();
         });
@@ -275,40 +356,120 @@ public class PrathamTeamClient extends TeamClient {
                     UUID id = ship.getId();
                     AbstractObject target = shipTargets.get(id);
                     if (target != null) {
-                        claimedBeacons.remove(target.getId());
+                        claimedTargets.remove(target.getId());
                     }
                     shipTargets.put(id, null);
+                    shipAimingForBase.put(id, false);
                     shipPaths.put(id, null);
                     shipPathIndices.put(id, 0);
                     shipStuckTicks.put(id, 0);
+                    shipReplanCooldowns.put(id, 0);
                 }
             }
         }
     }
 
     /**
-     * finds the closest beacon that isnt already claimed by one of our other ships.
-     * uses toroidal distance so it works correctly near the world edges.
+     * picks the best target for the ship based on its current state:
+     * 1. if energy is low, go for the nearest beacon to recharge
+     * 2. if carrying enough resources, go to our nearest base to deposit them
+     * 3. otherwise go for the nearest mineable asteroid to collect resources
+     * 4. if no asteroids around, fall back to beacons for points
      */
-    private Beacon findNearestFreeBeacon(Toroidal2DPhysics space, Ship ship) {
-        Beacon best = null;
+    private AbstractObject chooseTarget(Toroidal2DPhysics space, Ship ship) {
+        UUID id = ship.getId();
+
+        // priority 1: low energy, get a beacon before we die
+        if (ship.getEnergy() < LOW_ENERGY_THRESHOLD) {
+            shipAimingForBase.put(id, false);
+            return findNearest(space, ship, space.getBeacons());
+        }
+
+        // priority 2: carrying resources, go to base to deposit
+        if (ship.getResources().getTotal() > RESOURCE_THRESHOLD) {
+            shipAimingForBase.put(id, true);
+            return findNearestFriendlyBase(space, ship);
+        }
+
+        // priority 3: go for the nearest mineable asteroid
+        shipAimingForBase.put(id, false);
+        AbstractObject bestAsteroid = findNearestMineableAsteroid(space, ship);
+        if (bestAsteroid != null) {
+            return bestAsteroid;
+        }
+
+        // fallback: no asteroids, just grab a beacon for points
+        return findNearest(space, ship, space.getBeacons());
+    }
+
+    /**
+     * finds the nearest mineable asteroid that isnt already claimed by another
+     * ship on our team. mineable asteroids give us resources and count toward
+     * our coop score when collected.
+     */
+    private AbstractObject findNearestMineableAsteroid(Toroidal2DPhysics space, Ship ship) {
+        AbstractObject best = null;
         double bestDist = Double.MAX_VALUE;
-        for (Beacon b : space.getBeacons()) {
-            if (claimedBeacons.containsKey(b.getId())) continue;
-            double d = space.findShortestDistance(ship.getPosition(), b.getPosition());
+
+        for (Asteroid a : space.getAsteroids()) {
+            if (!a.isMineable()) continue;
+            if (claimedTargets.containsKey(a.getId())) continue;
+
+            double d = space.findShortestDistance(ship.getPosition(), a.getPosition());
             if (d < bestDist) {
                 bestDist = d;
-                best = b;
+                best = a;
             }
         }
         return best;
     }
 
     /**
-     * draws debug graphics every tick so we can see whats going on:
+     * finds our teams nearest base. we need to go here to deposit resources
+     * so they count toward the score.
+     */
+    private AbstractObject findNearestFriendlyBase(Toroidal2DPhysics space, Ship ship) {
+        AbstractObject best = null;
+        double bestDist = Double.MAX_VALUE;
+
+        for (Base base : space.getBases()) {
+            if (!base.getTeamName().equals(ship.getTeamName())) continue;
+
+            double d = space.findShortestDistance(ship.getPosition(), base.getPosition());
+            if (d < bestDist) {
+                bestDist = d;
+                best = base;
+            }
+        }
+        return best;
+    }
+
+    /**
+     * helper that finds the nearest object from a set that isnt already
+     * claimed by one of our other ships.
+     */
+    private <T extends AbstractObject> AbstractObject findNearest(
+            Toroidal2DPhysics space, Ship ship, Set<T> objects) {
+        AbstractObject best = null;
+        double bestDist = Double.MAX_VALUE;
+
+        for (T obj : objects) {
+            if (claimedTargets.containsKey(obj.getId())) continue;
+            double d = space.findShortestDistance(ship.getPosition(), obj.getPosition());
+            if (d < bestDist) {
+                bestDist = d;
+                best = obj;
+            }
+        }
+        return best;
+    }
+
+    /**
+     * draws debug graphics every tick so we can see the graph and pathfinding:
      * - white grid lines showing the cell boundaries
+     * - red filled rectangles for blocked cells (obstacles in the graph)
      * - cyan dots at each passable vertex in the graph
-     * - yellow lines showing the bfs path the ship is currently following
+     * - yellow lines showing the a* path the ship is currently following
      */
     @Override
     public Set<SpacewarGraphics> getGraphics() {
@@ -337,12 +498,21 @@ public class PrathamTeamClient extends TeamClient {
             graphics.add(line);
         }
 
+        // red filled rectangles for blocked cells so you can see where obstacles are
+        Color blockedColor = new Color(255, 0, 0, 80);
+        for (Position p : graph.getBlockedCells()) {
+            RectangleGraphics rect = new RectangleGraphics(
+                    (int) cellW, (int) cellH, blockedColor, p);
+            rect.setFill(true);
+            graphics.add(rect);
+        }
+
         // small cyan dot at every passable vertex
         for (SearchVertex v : graph.getVertices()) {
             graphics.add(new CircleGraphics(6, Color.CYAN, v.getPosition()));
         }
 
-        // draw the remaining bfs path for each ship in yellow
+        // draw the remaining a* path for each ship in yellow
         for (Map.Entry<UUID, List<SearchVertex>> entry : shipPaths.entrySet()) {
             List<SearchVertex> path = entry.getValue();
             if (path == null || path.size() < 2) continue;
@@ -369,7 +539,7 @@ public class PrathamTeamClient extends TeamClient {
         return graphics;
     }
 
-    // we dont buy anything, just focus on collecting beacons
+    // we dont buy anything for now, just focus on collecting resources
     @Override
     public Map<UUID, PurchaseTypes> getTeamPurchases(Toroidal2DPhysics space,
             Set<AbstractActionableObject> actionableObjects,
@@ -385,15 +555,15 @@ public class PrathamTeamClient extends TeamClient {
         return new HashMap<>();
     }
 
-    // not used for project 1
+    // not used for this project
     @Override
     public Map<UUID, AbstractGameAgent> getGameSearch(Toroidal2DPhysics space,
             Set<AbstractActionableObject> actionableObjects) {
         return null;
     }
 
+    // called when the game ends, nothing to clean up
     @Override
     public void shutDown(Toroidal2DPhysics space) {
-        // nothing to clean up
     }
 }

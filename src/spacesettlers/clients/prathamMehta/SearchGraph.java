@@ -3,10 +3,9 @@ package spacesettlers.clients.prathamMehta;
 import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
-import java.util.LinkedList;
 import java.util.List;
 import java.util.Map;
-import java.util.Queue;
+import java.util.PriorityQueue;
 
 import spacesettlers.objects.AbstractObject;
 import spacesettlers.objects.Asteroid;
@@ -17,9 +16,10 @@ import spacesettlers.simulator.Toroidal2DPhysics;
 import spacesettlers.utilities.Position;
 
 /**
- * builds a grid-based navigation graph over the game world for bfs pathfinding.
+ * this builds a grid-based navigation graph over the game world for a* pathfinding.
  * splits the world into a 20x9 grid, puts a vertex at the center of each cell
  * thats not blocked by an obstacle, and connects adjacent free cells as edges.
+ * uses toroidal euclidean distance as the heuristic for a* search.
  */
 public class SearchGraph {
 
@@ -31,9 +31,16 @@ public class SearchGraph {
     // all the passable vertices in the graph
     private List<SearchVertex> vertices;
 
+    // positions of blocked cells so the graphics can draw them
+    private List<Position> blockedCells;
+
     // dimensions of a single grid cell in pixels
     private double cellW;
     private double cellH;
+
+    // world size in pixels, saved so we dont have to recalculate
+    private double worldW;
+    private double worldH;
 
     /**
      * creates a new graph from the current world state.
@@ -42,7 +49,10 @@ public class SearchGraph {
     public SearchGraph(Toroidal2DPhysics space) {
         this.cellW = (double) space.getWidth()  / GRID_COLS;
         this.cellH = (double) space.getHeight() / GRID_ROWS;
+        this.worldW = space.getWidth();
+        this.worldH = space.getHeight();
         this.vertices = new ArrayList<>();
+        this.blockedCells = new ArrayList<>();
         buildGraph(space);
     }
 
@@ -66,11 +76,13 @@ public class SearchGraph {
                 if (isCellFree(space, center)) {
                     grid[row][col] = new SearchVertex(center);
                     vertices.add(grid[row][col]);
+                } else {
+                    blockedCells.add(center);
                 }
             }
         }
 
-        // step 2: hook up each vertex to its 4 neighbors
+        // step 2: match up each vertex to its 4 neighbors
         // the modulo math handles wrapping around at world edges
         int[][] directions = { {-1, 0}, {1, 0}, {0, -1}, {0, 1} };
 
@@ -94,8 +106,9 @@ public class SearchGraph {
 
     /**
      * checks if a grid cell is clear of impassable stuff. ships, beacons, stars,
-     * and mineable asteroids are fine to fly through. non-mineable asteroids and
-     * bases are solid and will block the cell.
+     * and mineable asteroids are fine to fly through since theyre either collectible
+     * or moving around too fast to treat as walls. non-mineable asteroids and
+     * bases are the only real obstacles.
      *
      * uses toroidal distance on each axis so obstacles near the world boundary
      * correctly block cells on the other side of the wrap.
@@ -103,11 +116,9 @@ public class SearchGraph {
     private boolean isCellFree(Toroidal2DPhysics space, Position center) {
         double halfW  = cellW / 2.0;
         double halfH  = cellH / 2.0;
-        double worldW = space.getWidth();
-        double worldH = space.getHeight();
 
         for (AbstractObject obj : space.getAllObjects()) {
-            // these are all passable, skip them
+            // these are all passable, so skip them
             if (obj instanceof Ship)   continue;
             if (obj instanceof Beacon) continue;
             if (obj instanceof Star)   continue;
@@ -128,42 +139,85 @@ public class SearchGraph {
     }
 
     /**
-     * standard bfs from start to goal. resets all visited flags first, then
-     * explores in fifo order which guarantees the shortest path (fewest hops).
-     * returns the full path as a list of vertices, or null if theres no way to get there.
+     * a* search from start to goal. uses a priority queue sorted by fCost (g + h)
+     * so it always expands the most promising vertex first. the heuristic is
+     * toroidal euclidean distance which is admissible (never overestimates) and
+     * consistent.
+     *
+     * returns the optimal path as a list of vertices, or null if no path exists.
      */
-    public List<SearchVertex> bfs(SearchVertex start, SearchVertex goal) {
-        // clear visited flags from last search
+    public List<SearchVertex> astar(SearchVertex start, SearchVertex goal) {
+        // reset all vertices for a fresh search
         for (SearchVertex v : vertices) {
             v.resetVisited();
+            v.resetCosts();
         }
 
-        Queue<SearchVertex> queue = new LinkedList<>();
+        // start vertex has zero cost to reach
+        start.setGCost(0);
+        start.setFCost(heuristic(start, goal));
+
+        PriorityQueue<SearchVertex> openSet = new PriorityQueue<>();
         Map<SearchVertex, SearchVertex> parent = new HashMap<>();
 
-        queue.add(start);
-        start.markVisited();
+        openSet.add(start);
         parent.put(start, null);
 
-        while (!queue.isEmpty()) {
-            SearchVertex current = queue.poll();
+        while (!openSet.isEmpty()) {
+            SearchVertex current = openSet.poll();
 
-            // found it, trace back the path
+            // skip if we already expanded this vertex (it got re-added with a worse cost)
+            if (current.isVisited()) continue;
+            current.markVisited();
+
+            // found the goal, trace back the path
             if (current == goal) {
                 return reconstructPath(parent, goal);
             }
 
             for (SearchVertex neighbor : current.getNeighbors()) {
-                if (!neighbor.isVisited()) {
-                    neighbor.markVisited();
+                if (neighbor.isVisited()) continue;
+
+                // cost to get to this neighbor through the current vertex
+                double edgeCost = toroidalDistance(current.getPosition(), neighbor.getPosition());
+                double tentativeG = current.getGCost() + edgeCost;
+
+                // only update if this is a cheaper way to reach the neighbor
+                if (tentativeG < neighbor.getGCost()) {
+                    neighbor.setGCost(tentativeG);
+                    neighbor.setFCost(tentativeG + heuristic(neighbor, goal));
                     parent.put(neighbor, current);
-                    queue.add(neighbor);
+                    openSet.add(neighbor);
                 }
             }
         }
 
         // no path exists between start and goal
         return null;
+    }
+
+    /**
+     * the heuristic for a*. uses toroidal euclidean distance which is the
+     * straight line distance between two points on a torus (accounts for wrapping).
+     * this is admissible because the straight line is always <= the actual path,
+     * and consistent because moving one step closer can never reduce the estimate
+     * by more than the step cost.
+     */
+    private double heuristic(SearchVertex a, SearchVertex b) {
+        return toroidalDistance(a.getPosition(), b.getPosition());
+    }
+
+    /**
+     * calculates the shortest straight-line distance between two positions
+     * on a toroidal world. checks both the direct distance and the wrapped
+     * distance on each axis, and picks the shorter one.
+     */
+    private double toroidalDistance(Position p1, Position p2) {
+        double rawDx = Math.abs(p1.getX() - p2.getX());
+        double rawDy = Math.abs(p1.getY() - p2.getY());
+        double dx = Math.min(rawDx, worldW - rawDx);
+        double dy = Math.min(rawDy, worldH - rawDy);
+        return Math.sqrt(dx * dx + dy * dy);
     }
 
     /**
@@ -187,21 +241,31 @@ public class SearchGraph {
         SearchVertex nearest = null;
         double bestDist = Double.MAX_VALUE;
 
-        double worldW = cellW * GRID_COLS;
-        double worldH = cellH * GRID_ROWS;
-
         for (SearchVertex v : vertices) {
-            double rawDx = Math.abs(v.getPosition().getX() - p.getX());
-            double rawDy = Math.abs(v.getPosition().getY() - p.getY());
-            double dx = Math.min(rawDx, worldW - rawDx);
-            double dy = Math.min(rawDy, worldH - rawDy);
-            double dist = Math.sqrt(dx * dx + dy * dy);
+            double dist = toroidalDistance(v.getPosition(), p);
             if (dist < bestDist) {
                 bestDist = dist;
                 nearest = v;
             }
         }
         return nearest;
+    }
+
+    /**
+     * checks if any of the next few waypoints in the path are now blocked.
+     * only looks ahead a limited number of steps so we dont replan because
+     * of an asteroid thats near a distant waypoint the ship wont reach for
+     * a while (it might move away by then). this keeps replanning focused
+     * on actual immediate threats to the current route.
+     */
+    public boolean isPathBlocked(Toroidal2DPhysics space, List<SearchVertex> path, int fromIndex) {
+        int lookAhead = Math.min(fromIndex + 4, path.size());
+        for (int i = fromIndex; i < lookAhead; i++) {
+            if (!isCellFree(space, path.get(i).getPosition())) {
+                return true;
+            }
+        }
+        return false;
     }
 
     // getter for the graphics renderer to draw all the vertices
@@ -217,5 +281,10 @@ public class SearchGraph {
     // cell height in pixels
     public double getCellHeight() {
         return cellH;
+    }
+
+    // positions of blocked cells for drawing obstacles on the graphics overlay
+    public List<Position> getBlockedCells() {
+        return blockedCells;
     }
 }
